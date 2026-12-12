@@ -1,0 +1,4 @@
+/core/target/
+/dist/
+*.sqlite
+*.tmp
