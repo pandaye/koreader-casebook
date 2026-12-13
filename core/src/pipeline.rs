@@ -252,15 +252,7 @@ pub fn apply_extraction_result(
     is_partial: bool,
 ) -> Result<()> {
     let mut temp_map: HashMap<String, i64> = HashMap::new();
-    let mut latest_identity_map: HashMap<i64, (String, String, String)> =
-        if output.new_entities.is_empty() && output.identity_updates.is_empty() {
-            HashMap::new()
-        } else {
-            tx.list_entities_for_prompt(scope_id)?
-                .into_iter()
-                .map(|e| (e.id, (e.canonical_name, e.latest_identity, e.latest_status)))
-                .collect()
-        };
+    let mut identity_updates = Vec::new();
 
     for ne in &output.new_entities {
         let name = ne.name.trim();
@@ -268,7 +260,6 @@ pub fn apply_extraction_result(
             continue;
         }
         let unlock_pos = ground(&ne.quote);
-        let status = normalize_status(&ne.status);
         let importance = normalize_importance(&ne.importance);
 
         let mut existing_id = tx.find_entity_by_name_or_alias(scope_id, name)?;
@@ -285,50 +276,13 @@ pub fn apply_extraction_result(
         }
 
         let entity_id = if let Some(id) = existing_id {
-            if let Some((prev_canonical, prev_identity, prev_status)) =
-                latest_identity_map.get(&id).cloned()
-            {
-                if name != prev_canonical {
-                    tx.insert_alias(scope_id, id, name, unlock_pos, chapter_idx, is_partial)?;
-                }
-                let raw_id_text = ne.identity.trim();
-                let effective_id_text = if raw_id_text.is_empty() {
-                    prev_identity.as_str()
-                } else {
-                    raw_id_text
-                };
-                let effective_status = if status == "unknown" {
-                    prev_status.as_str()
-                } else {
-                    status
-                };
-                if (!raw_id_text.is_empty() || status != "unknown")
-                    && (effective_id_text != prev_identity || effective_status != prev_status)
-                {
-                    tx.insert_identity(
-                        scope_id,
-                        id,
-                        unlock_pos,
-                        chapter_idx,
-                        effective_id_text,
-                        effective_status,
-                        &ne.quote,
-                        is_partial,
-                    )?;
-                    latest_identity_map.insert(
-                        id,
-                        (
-                            prev_canonical,
-                            effective_id_text.to_string(),
-                            effective_status.to_string(),
-                        ),
-                    );
-                }
+            if name != tx.entity_name(id)? {
+                tx.insert_alias(scope_id, id, name, unlock_pos, chapter_idx, is_partial)?;
             }
             id
         } else {
             let code = tx.next_entity_code(scope_id)?;
-            let id = tx.insert_entity(
+            tx.insert_entity(
                 scope_id,
                 &code,
                 name,
@@ -336,27 +290,16 @@ pub fn apply_extraction_result(
                 unlock_pos,
                 chapter_idx,
                 is_partial,
-            )?;
-            let id_text = ne.identity.trim();
-            if !id_text.is_empty() || status != "unknown" {
-                tx.insert_identity(
-                    scope_id,
-                    id,
-                    unlock_pos,
-                    chapter_idx,
-                    id_text,
-                    status,
-                    &ne.quote,
-                    is_partial,
-                )?;
-                latest_identity_map
-                    .insert(id, (name.to_string(), id_text.to_string(), status.to_string()));
-            } else {
-                latest_identity_map
-                    .insert(id, (name.to_string(), String::new(), "unknown".to_string()));
-            }
-            id
+            )?
         };
+
+        identity_updates.push((
+            unlock_pos,
+            entity_id,
+            ne.identity.trim(),
+            normalize_status(&ne.status),
+            ne.quote.as_str(),
+        ));
 
         if !ne.temp_id.trim().is_empty() {
             temp_map.insert(ne.temp_id.trim().to_string(), entity_id);
@@ -381,7 +324,14 @@ pub fn apply_extraction_result(
             continue;
         };
         let unlock_pos = ground(&ar.quote);
-        tx.insert_alias(scope_id, entity_id, alias, unlock_pos, chapter_idx, is_partial)?;
+        tx.insert_alias(
+            scope_id,
+            entity_id,
+            alias,
+            unlock_pos,
+            chapter_idx,
+            is_partial,
+        )?;
     }
 
     for iu in &output.identity_updates {
@@ -390,47 +340,44 @@ pub fn apply_extraction_result(
         else {
             continue;
         };
-        let raw_id_text = iu.identity.trim();
-        let status = normalize_status(&iu.status);
-        if raw_id_text.is_empty() && status == "unknown" {
+        identity_updates.push((
+            ground(&iu.quote),
+            entity_id,
+            iu.identity.trim(),
+            normalize_status(&iu.status),
+            iu.quote.as_str(),
+        ));
+    }
+
+    // Apply both kinds of update in reading order before inheriting any missing fields.
+    identity_updates.sort_by_key(|update| update.0);
+    for (unlock_pos, entity_id, identity, status, quote) in identity_updates {
+        if identity.is_empty() && status == "unknown" {
             continue;
         }
-        let (prev_canonical, prev_identity, prev_status) = latest_identity_map
-            .get(&entity_id)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), String::new(), "unknown".to_string()));
-        let effective_id_text = if raw_id_text.is_empty() {
-            prev_identity.as_str()
+        let (prev_identity, prev_status) = tx.identity_at(entity_id, unlock_pos)?;
+        let identity = if identity.is_empty() {
+            &prev_identity
         } else {
-            raw_id_text
+            identity
         };
-        let effective_status = if status == "unknown" {
-            prev_status.as_str()
+        let status = if status == "unknown" {
+            &prev_status
         } else {
             status
         };
-        if effective_id_text == prev_identity && effective_status == prev_status {
-            continue;
+        if identity != prev_identity || status != prev_status {
+            tx.insert_identity(
+                scope_id,
+                entity_id,
+                unlock_pos,
+                chapter_idx,
+                identity,
+                status,
+                quote,
+                is_partial,
+            )?;
         }
-        let unlock_pos = ground(&iu.quote);
-        tx.insert_identity(
-            scope_id,
-            entity_id,
-            unlock_pos,
-            chapter_idx,
-            effective_id_text,
-            effective_status,
-            &iu.quote,
-            is_partial,
-        )?;
-        latest_identity_map.insert(
-            entity_id,
-            (
-                prev_canonical,
-                effective_id_text.to_string(),
-                effective_status.to_string(),
-            ),
-        );
     }
 
     for ev in &output.events {
@@ -507,6 +454,22 @@ pub fn apply_extraction_result(
     Ok(())
 }
 
+fn check_cancelled(
+    cancel: &AtomicBool,
+    scope_id: i64,
+    chapter_idx: i64,
+    processed: usize,
+) -> Result<()> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(PipelineError::Cancelled {
+            scope_id: Some(scope_id),
+            chapter_idx: Some(chapter_idx),
+            processed,
+        });
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_chunks(
     tx: &DbTx<'_>,
@@ -520,20 +483,14 @@ fn process_chunks(
     mut ground_chunk: impl FnMut(&TextChunk, &str) -> i64,
 ) -> Result<()> {
     for chunk in chunks {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(PipelineError::Cancelled {
-                scope_id: Some(scope_id),
-                chapter_idx: Some(chapter_idx),
-                processed: processed_so_far,
-            });
-        }
+        check_cancelled(cancel, scope_id, chapter_idx, processed_so_far)?;
         let entities = tx.list_entities_for_prompt(scope_id)?;
-        let output = extract_chunk(cfg, &entities, &chunk.text).map_err(|source| {
-            PipelineError::ChapterLlm {
-                scope_id,
-                chapter_idx,
-                source,
-            }
+        let output = extract_chunk(cfg, &entities, &chunk.text);
+        check_cancelled(cancel, scope_id, chapter_idx, processed_so_far)?;
+        let output = output.map_err(|source| PipelineError::ChapterLlm {
+            scope_id,
+            chapter_idx,
+            source,
         })?;
         apply_extraction_result(
             tx,
@@ -617,13 +574,7 @@ pub fn sync_chapters(
     let mut processed = 0usize;
 
     for ch in pending {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(PipelineError::Cancelled {
-                scope_id: Some(scope_id),
-                chapter_idx: Some(ch.chapter_idx),
-                processed,
-            });
-        }
+        check_cancelled(cancel, scope_id, ch.chapter_idx, processed)?;
 
         let chapter_text = extract_text_range(book, ch.start_pos, ch.end_pos)?;
         let chunks = split_chinese_chunks(
@@ -656,6 +607,7 @@ pub fn sync_chapters(
         }
 
         tx.update_scope_chapter_state(scope_id, ch.chapter_idx, "complete", ch.end_pos, 0)?;
+        check_cancelled(cancel, scope_id, ch.chapter_idx, processed)?;
         tx.commit()?;
 
         processed += 1;
@@ -817,6 +769,7 @@ fn analyze_partial_cutoff(
     }
 
     tx.update_scope_chapter_state(scope_id, chapter_idx, "partial", effective_cutoff, 0)?;
+    check_cancelled(cancel, scope_id, chapter_idx, 0)?;
     tx.commit()?;
 
     on_event(&serde_json::json!({
@@ -1008,6 +961,7 @@ fn analyze_partial_text_file(
         new_indexed_pos,
         total_len as i64,
     )?;
+    check_cancelled(cancel, scope_id, chapter_idx, 0)?;
     tx.commit()?;
 
     on_event(&serde_json::json!({
@@ -1132,7 +1086,16 @@ mod tests {
         zip.finish().unwrap();
     }
 
-    fn spawn_single_mock(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+    fn spawn_single_mock(
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        spawn_mock_with_hook(responses, || {})
+    }
+
+    fn spawn_mock_with_hook(
+        responses: Vec<String>,
+        before_response: impl Fn() + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/v1/chat/completions");
@@ -1160,7 +1123,10 @@ mod tests {
                 if content_length > 0 {
                     reader.read_exact(&mut buf).unwrap();
                 }
-                cap_c.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+                cap_c
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
 
                 let body = serde_json::json!({
                     "choices": [{ "message": { "content": resp_content } }]
@@ -1171,11 +1137,76 @@ mod tests {
                     body.len(),
                     body
                 );
+                before_response();
                 stream.write_all(http.as_bytes()).unwrap();
                 stream.flush().unwrap();
             }
         });
         (url, captured, handle)
+    }
+
+    #[test]
+    fn test_cancellation_during_last_request_rolls_back_chapter() {
+        let dir = temp_dir("cancel_last_request");
+        let epub_path = dir.join("book.epub");
+        let text_path = dir.join("partial.txt");
+        let text = "陈医生从雨夜中走进大厅。";
+        write_multi_spine_chapter_epub(&epub_path, text, "尾声");
+        std::fs::write(&text_path, text).unwrap();
+        let book = parse_epub(&epub_path).unwrap();
+        let mut db = Database::open_in_memory().unwrap();
+        inspect(&epub_path, &db).unwrap();
+        let scope_id = create_scope(&db, "取消整理", 1, Some(1)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request_cancel = Arc::clone(&cancel);
+        let response = serde_json::json!({
+            "new_entities": [{"name": "陈医生", "quote": text}]
+        })
+        .to_string();
+        let (base_url, requests, server) = spawn_mock_with_hook(vec![response; 3], move || {
+            request_cancel.store(true, Ordering::SeqCst);
+        });
+        let cfg = ApiConfig {
+            base_url,
+            api_key: "test".into(),
+            ..ApiConfig::default()
+        };
+        for source in [
+            None,
+            Some(PartialSource::CutoffPos {
+                book: &book,
+                cutoff_pos: book.chapters[0].end_pos,
+            }),
+            Some(PartialSource::TextFile {
+                text_path: &text_path,
+            }),
+        ] {
+            cancel.store(false, Ordering::SeqCst);
+            let on_event = |event: &serde_json::Value| panic!("unexpected event: {event}");
+            let result = match source {
+                None => sync_chapters(&book, &mut db, &cfg, scope_id, 1, 1, &cancel, on_event),
+                Some(source) => {
+                    analyze_partial(&mut db, &cfg, scope_id, 1, source, &cancel, on_event)
+                }
+            };
+            assert!(matches!(
+                result,
+                Err(PipelineError::Cancelled { processed: 0, .. })
+            ));
+            assert_eq!(
+                db.get_scope_chapter_state(scope_id, 1).unwrap().status,
+                "pending"
+            );
+            assert!(db.list_entities_for_prompt(scope_id).unwrap().is_empty());
+            assert_eq!(
+                db.get_meta(&format!("partial_prefix_hash:{scope_id}:1"))
+                    .unwrap(),
+                None
+            );
+        }
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1593,6 +1624,83 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn test_identity_updates_inherit_only_from_their_reading_position() {
+        let dir = temp_dir("identity_order");
+        let db_path = dir.join("casebook.sqlite");
+        let mut db = Database::open(&db_path).unwrap();
+        db.upsert_chapters(&[ChapterRecord {
+            chapter_idx: 1,
+            title: "第一章".into(),
+            start_pos: 0,
+            end_pos: 400,
+            char_count: 400,
+        }])
+        .unwrap();
+        let scope_id = create_scope(&db, "身份揭晓", 1, Some(1)).unwrap();
+        let out_of_order = serde_json::from_value(serde_json::json!({
+            "new_entities": [{"temp_id": "T1", "name": "阿青", "quote": "阿青走进大厅"}],
+            "identity_updates": [
+                {"entity_id": "T1", "identity": "内鬼", "quote": "阿青是内鬼"},
+                {"entity_id": "T1", "status": "missing", "quote": "阿青失踪"}
+            ]
+        }))
+        .unwrap();
+        let earlier = serde_json::from_value(serde_json::json!({
+            "new_entities": [{"name": "阿青", "status": "alive", "quote": "有人看见阿青"}]
+        }))
+        .unwrap();
+
+        db.with_transaction(|tx| {
+            apply_extraction_result(
+                tx,
+                scope_id,
+                1,
+                &out_of_order,
+                |quote| match quote {
+                    "阿青走进大厅" => 100,
+                    "阿青失踪" => 200,
+                    "阿青是内鬼" => 300,
+                    _ => unreachable!(),
+                },
+                false,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        db.with_transaction(|tx| {
+            apply_extraction_result(tx, scope_id, 1, &earlier, |_| 150, false).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT unlock_pos, identity_text, status FROM entity_identities ORDER BY unlock_pos",
+        ).unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (150, String::new(), "alive".into()),
+                (200, String::new(), "missing".into()),
+                (300, "内鬼".into(), "missing".into()),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

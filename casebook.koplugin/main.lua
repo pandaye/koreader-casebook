@@ -92,43 +92,7 @@ local function utf8_char_count(s)
     return count
 end
 
-local SPINE_STRIDE = 10000000
 local global_temp_seq = 0
-
-local function advance_pos_with_counts(counts, start_pos, char_offset, max_pos)
-    if type(counts) ~= "table" or start_pos < 0 then
-        return start_pos
-    end
-    local spine_idx = math.floor(start_pos / SPINE_STRIDE)
-    local cur_off = start_pos - spine_idx * SPINE_STRIDE
-    local end_spine = math.floor(max_pos / SPINE_STRIDE)
-    if spine_idx < 0 or end_spine < spine_idx or #counts < (end_spine + 1) then
-        return start_pos
-    end
-    for s = spine_idx, end_spine do
-        local c = tonumber(counts[s + 1])
-        if not c or c < 0 then
-            return start_pos
-        end
-    end
-
-    cur_off = math.min(cur_off, tonumber(counts[spine_idx + 1]) or 0)
-    local remaining = math.max(0, math.floor(tonumber(char_offset) or 0))
-    while true do
-        local spine_len = tonumber(counts[spine_idx + 1]) or 0
-        local avail = math.max(0, spine_len - cur_off)
-        if remaining <= avail then
-            local pos = spine_idx * SPINE_STRIDE + cur_off + remaining
-            return math.min(pos, max_pos)
-        end
-        remaining = remaining - avail
-        if spine_idx >= end_spine then
-            return max_pos
-        end
-        spine_idx = spine_idx + 1
-        cur_off = 0
-    end
-end
 
 local CasebookPlugin = WidgetContainer:extend({
     name = "casebook",
@@ -766,39 +730,11 @@ function CasebookPlugin:resolveCurrentPos(pageno)
         return res
     end
 
-    local est_pos = 0
-    if locate_res and locate_res.pos then
-        est_pos = tonumber(locate_res.pos) or 0
-    elseif ch_rec then
-        local start_spine = math.floor(ch_rec.start_pos / SPINE_STRIDE)
-        local end_spine = math.floor(ch_rec.end_pos / SPINE_STRIDE)
-        local pct = math.max(0, math.min(1, tonumber(chapter_pct) or 0))
-        if start_spine == end_spine then
-            est_pos = ch_rec.start_pos + math.floor((ch_rec.end_pos - ch_rec.start_pos) * pct)
-        else
-            local raw_counts = (store and type(store.getMeta) == "function")
-                and store:getMeta("spine_char_counts")
-                or nil
-            local counts = nil
-            if type(raw_counts) == "string" and raw_counts ~= "" then
-                local ok_dec, decoded = pcall(config.decodeJson, raw_counts)
-                if ok_dec and type(decoded) == "table" then
-                    counts = decoded
-                end
-            end
-            if counts then
-                local target_chars = math.floor((ch_rec.char_count or 0) * pct)
-                est_pos = advance_pos_with_counts(counts, ch_rec.start_pos, target_chars, ch_rec.end_pos)
-            else
-                est_pos = ch_rec.start_pos
-            end
-        end
-    end
-
+    -- A page ratio can overestimate the text the reader has reached.
     local res = {
         pageno = p,
         chapter_idx = chapter_idx,
-        pos = est_pos,
+        pos = ch_rec and ch_rec.start_pos or 0,
         matched = false,
         fallback_text = fallback_text,
     }
@@ -821,37 +757,24 @@ function CasebookPlugin:_findBoundaryPendingScope(chapter_idx)
     if not store then
         return nil
     end
-    local scopes = store:listScopes()
-    local best = nil
-    for _, s in ipairs(scopes) do
-        if s.end_chapter_idx ~= nil and s.end_chapter_idx < chapter_idx then
-            if best == nil then
-                best = s
-            elseif s.end_chapter_idx > best.end_chapter_idx then
-                best = s
-            elseif s.end_chapter_idx == best.end_chapter_idx then
-                if s.created_at ~= best.created_at then
-                    if s.created_at > best.created_at then
-                        best = s
-                    end
-                elseif s.id > best.id then
-                    best = s
+    local best, first_pending, last_pending, pending_count
+    for _, scope in ipairs(store:listScopes()) do
+        local end_idx = scope.end_chapter_idx
+        if end_idx and end_idx < chapter_idx then
+            local closer = not best or end_idx > best.end_chapter_idx
+            if best and end_idx == best.end_chapter_idx then
+                closer = scope.created_at > best.created_at
+                    or (scope.created_at == best.created_at and scope.id > best.id)
+            end
+            if closer then
+                local count, first, last = store:getScopePendingCount(scope.id, end_idx)
+                if count > 0 then
+                    best, first_pending, last_pending, pending_count = scope, first, last, count
                 end
             end
         end
     end
-    if not best then
-        return nil
-    end
-    local end_state = store:getScopeChapterState(best.id, best.end_chapter_idx)
-    if end_state.status == "complete" then
-        return nil
-    end
-    local count, first_pending, last_pending = store:getScopePendingCount(best.id, best.end_chapter_idx)
-    if count >= 1 and last_pending and last_pending <= best.end_chapter_idx then
-        return best, first_pending, last_pending, count
-    end
-    return nil
+    return best, first_pending, last_pending, pending_count
 end
 
 function CasebookPlugin:_handleBoundaryPendingScope(chapter_idx, max_auto)

@@ -252,6 +252,28 @@ impl Database {
 }
 
 impl<'a> DbTx<'a> {
+    pub(crate) fn entity_name(&self, entity_id: i64) -> Result<String> {
+        Ok(self.tx.query_row(
+            "SELECT canonical_name FROM entities WHERE id = ?1",
+            params![entity_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn identity_at(&self, entity_id: i64, pos: i64) -> Result<(String, String)> {
+        let identity = self
+            .tx
+            .query_row(
+                "SELECT identity_text, status FROM entity_identities \
+             WHERE entity_id = ?1 AND unlock_pos <= ?2 \
+             ORDER BY unlock_pos DESC, id DESC LIMIT 1",
+                params![entity_id, pos],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(identity.unwrap_or_else(|| (String::new(), "unknown".to_owned())))
+    }
+
     /// Commits the transaction.
     pub fn commit(self) -> Result<()> {
         self.tx.commit()?;

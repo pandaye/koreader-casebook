@@ -813,6 +813,8 @@ exit 1
         assert_not_nil(hl_fn)
         local hl_item = hl_fn({ selected_text = { text = "“林晚”" } })
         assert_true(hl_item.show_in_highlight_dialog_func(), "highlight button visible inside scope")
+        assert_eq(#plugin:handleHighlightLookup("“林晚”"), 0, "failed locate must not reveal entries at the guessed position")
+        ui:setPage(3)
         local matches = plugin:handleHighlightLookup("“林晚”")
         assert_eq(#matches, 1)
         assert_eq(matches[1].canonical_name, "林晚")
@@ -1458,9 +1460,9 @@ test("test_drain_pending_recheck_on_partial_and_test_api_done", function()
 end)
 
 -- ============================================================================
--- Test 15: Multi-spine fallback position estimation never linearly interpolates across 10M stride
+-- Test 15: Unmatched pages use the confirmed chapter boundary
 -- ============================================================================
-test("test_cross_spine_fallback_position_estimation_no_spoiler", function()
+test("test_unmatched_cross_spine_pages_use_chapter_start", function()
     with_temp_env(function(dir)
         local CasebookPlugin = require("main")
         local plugin_dir = dir .. "/plugin"
@@ -1508,29 +1510,46 @@ test("test_cross_spine_fallback_position_estimation_no_spoiler", function()
         })
         plugin:onReaderReady()
 
-        -- A) With spine_char_counts = [500, 800]:
-        -- At page 3/10 (pct = 2/10 = 0.2 -> 200 chars from start_pos 100 = 300, strictly < spine 0 end 500)
         local pos_early = plugin:resolveCurrentPos(3)
         assert_false(pos_early.matched)
-        assert_eq(pos_early.pos, 300, "20% of multi-spine chapter must stay at 300 inside spine 0, never 2000100")
-        assert_true(pos_early.pos < 500, "must not spoil rest of spine 0")
+        assert_eq(pos_early.pos, 100, "the page ratio cannot confirm a reading position")
 
-        -- At page 7/10 (pct = 6/10 = 0.6 -> 600 chars from start_pos 100: 400 in spine 0 + 200 in spine 1 = 10000200)
         ui:setPage(7)
         plugin:invalidatePosCache()
         local pos_late = plugin:resolveCurrentPos(7)
         assert_false(pos_late.matched)
-        assert_eq(pos_late.pos, 10000200, "60% of multi-spine chapter must land accurately at 10000200 in spine 1")
-
-        -- B) Without spine_char_counts: conservative fallback to ch_rec.start_pos (100), NEVER 2_000_000+
-        local w = mock_sq3.open(db_path, "rw")
-        w:exec("DELETE FROM meta WHERE key = 'spine_char_counts';")
-        w:close()
-        plugin:refreshStore()
-        local pos_no_meta = plugin:resolveCurrentPos(7)
-        assert_false(pos_no_meta.matched)
-        assert_eq(pos_no_meta.pos, 100, "missing spine_char_counts must conservatively fall back to ch_rec.start_pos")
+        assert_eq(pos_late.pos, 100, "an unmatched later page still uses the confirmed chapter boundary")
         assert_eq(#mock_kr.ffiutil._spawned, 0)
+    end)
+end)
+
+test("test_boundary_sync_skips_completed_scopes", function()
+    with_temp_env(function(dir)
+        local CasebookPlugin = require("main")
+        local epub = dir .. "/book.epub"
+        local sidecar = dir .. "/book.sdr"
+        mock_kr.DocSettings:setSidecarDir(epub, sidecar)
+        setup_db(sidecar .. "/casebook.sqlite", 5, {
+            { id = 1, label = "短篇一", start_idx = 1, end_idx = 2 },
+            { id = 2, label = "短篇二", start_idx = 3, end_idx = 4 },
+        }, {
+            { scope_id = 1, chapter_idx = 1, status = "complete" },
+            { scope_id = 2, chapter_idx = 3, status = "complete" },
+            { scope_id = 2, chapter_idx = 4, status = "complete" },
+        })
+        local toc, pages = make_toc(5, 10)
+        local plugin = CasebookPlugin:new({
+            ui = mock_kr.buildMockUI({ file = epub, toc = toc, pages = pages, total_pages = 50, initial_page = 41 }),
+            path = dir .. "/plugin",
+            settings_dir = dir .. "/settings",
+        })
+        plugin:onReaderReady()
+        assert_true(plugin:saveConfig({ auto_sync_max_chapters = 0 }))
+        plugin:evaluateChapterTransition(5)
+        assert_not_nil(plugin._pending_confirm, "crossing finished scopes must surface older pending work")
+        assert_eq(plugin._pending_confirm.scope_id, 1)
+        assert_eq(plugin._pending_confirm.from, 2)
+        assert_eq(plugin._pending_confirm.to, 2)
     end)
 end)
 
